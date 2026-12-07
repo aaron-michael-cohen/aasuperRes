@@ -74,7 +74,6 @@ Production Inference & I/O Pipeline:
 ================================================================================
 """
 
-
 import sys
 import gc
 import argparse
@@ -87,31 +86,29 @@ import torchvision
 from torch.utils.data import Dataset, DataLoader
 import torch.optim as optim
 import torch.nn.functional as F
-
-# from torch_snippets import *
 from torchvision.transforms import v2
-
-# import matplotlib.pyplot as plt
 import cv2
 
 CNN_KERNEL_SIZE = 5
 CNN_PADDING_SIZE = 2
 RELU_LEAK_FACTOR_SLOPE = 0.4
-GAUSSION_BLUR_MIN_SIGMA = 0.01
-GAUSSION_BLUR_MAX_SIGMA = 0.20
-GAUSSION_BLUR_KERNEL_SIZE = 5
-DIFFERENCE_SCALING_FACTOR = 128.0 # 96.0 # 64.0 # 128 is best with 8 bit TIFFs
+DIFFERENCE_SCALING_FACTOR = 128.0
 BATCH_SIZE = 16
 DATASET_SIZE = BATCH_SIZE*128
 SHUFFLE_BATCH = True
-PADDING_SHIFT = 3 # 7 needs to be small for pooling alginment shift minimization
+PADDING_SHIFT = 3
 PADDING_FACTOR = 1 << PADDING_SHIFT
 N_EPOCHS = 30
-COSINE_ANNEALING_TMAX = 34 # 36 # N_EPOCHS+2
+COSINE_ANNEALING_TMAX = 34
 CROP_PATCH_SIZES = [(48, 48), (64, 64), (96, 96), (128, 128)]
 GPU_TORCH_FLOAT_DATATYPE = torch.float32
-#GPU_TORCH_FLOAT_DATATYPE = torch.bfloat16
 
+# global device settings to be determined in __main__
+device_name = None
+device = None
+USE_BF16 = None
+VERBOSE_FLAG = False
+PROGRESS_FLAG = True
 
 # functions to determine GPU device and capabilities
 def supports_bf16_autocast(device_name: str) -> bool:
@@ -135,12 +132,15 @@ def determine_gpu_device_name():
         else 'cpu'
     return name
 
-# detect GPU name and device and save as a globals,
-# also determine bfloat16 autocast capability
-device_name = determine_gpu_device_name()
-device = torch.device(device_name)
-USE_BF16 = supports_bf16_autocast(device_name)
-sys.stderr.write(f"Found GPU {device}.\n")
+def verbose(msg):
+    # display detailed messages if requested
+    if VERBOSE_FLAG:
+        sys.stderr.write(msg)
+        sys.stderr.flush()
+
+def progress_bar(pcnt):
+    if PROGRESS_FLAG:
+        print(f"PROGRESS:{pcnt:0.3}", flush=True)
 
 def pad_to_multiple_of_two(image, multiple=2, padding_value=0):
     """
@@ -164,7 +164,6 @@ def pad_to_multiple_of_two(image, multiple=2, padding_value=0):
     padded_image = cv2.copyMakeBorder(
         image,
         top, bottom, left, right,
-        # borderType=cv2.BORDER_CONSTANT,
         borderType=cv2.BORDER_REFLECT,
         value=[padding_value] * 3 if len(image.shape) == 3 else padding_value
     )
@@ -213,11 +212,6 @@ class ScalingDataset(Dataset):
         # start_y, start_x = random.randrange(0, height - self.crop_size[0]), random.randrange(0, width - self.crop_size[1])
         #
         # note here that we only want to sample within the original unpadded image
-        #height, width = self.image_out.shape[1:]
-        #start_y, start_x = random.randrange(self.pad_top, height - self.crop_size[0]), random.randrange(self.pad_left, width - self.crop_size[1])
-        #end_y, end_x = start_y + self.crop_size[0], start_x + self.crop_size[1]
-        # print(height, width, end_y - start_y, end_x - start_x)
-
         # we are sampling here for the highest energy patch but sometimes
         # we just pick randomly...
         #
@@ -241,16 +235,7 @@ class ScalingDataset(Dataset):
         return self.flip_and_transpose_crop_randomly(image_in, image_out)
 
     def update_batch_parameters(self):
-        #height, width = self.image_out.shape[1:]
-        #shifts = random.randrange(1, PADDING_SHIFT - 1)
-        #self.crop_size = (height >> shifts, width >> shifts)
-        # self.crop_size = (64, 64)
-        # print("crop_size", self.crop_size)
-        # self.crop_size = random.choice([(64, 64), (96, 96), (128, 128)])
-        # self.crop_size = random.choice([(48, 48), (64, 64), (96, 96), (128, 128)]) # 31.4674 dB
         self.crop_size = random.choice(CROP_PATCH_SIZES)
-        # self.crop_size = random.choice([(48, 48), (64, 64), (96, 96)]) #  31.4470 dB
-        # self.crop_size = random.choice([(32, 32), (48, 48), (64, 64), (96, 96), (128, 128)]) # 	31.4563 dB
 
     def flip_and_transpose_crop_randomly(self, image_in, image_out):
         """
@@ -272,14 +257,14 @@ class ScalingDataset(Dataset):
         Precomputes a 2D edge-energy lookup grid for every valid top-left (y, x)
         coordinate in the unpadded (3, H, W) tensor for each patch size.
         """
-        # Aligned (H - 1, W - 1) gradient magnitude map
+        # aligned (H - 1, W - 1) gradient magnitude map
         dx = (training_image[:, :-1, 1:] - training_image[:, :-1, :-1]).abs().mean(dim=0)
         dy = (training_image[:, 1:, :-1] - training_image[:, :-1, :-1]).abs().mean(dim=0)
         edge_map = (dx + dy).unsqueeze(0).unsqueeze(0)  # (1, 1, H - 1, W - 1)
 
         grids = {}
         for ps in patch_sizes:
-            # Output shape: (H - ps + 1, W - ps + 1) — covers every valid (y, x)
+            # output shape: (H - ps + 1, W - ps + 1) — covers every valid patch (start_y, start_x)
             scores = F.avg_pool2d(edge_map, kernel_size=ps[0] - 1, stride=1).squeeze().cpu().numpy()
             grids[ps[0]] = scores
 
@@ -291,7 +276,6 @@ class Identity(nn.Module):
 
     def forward(self, x):
         return x
-
 
 class DownConv(nn.Module):
     def __init__(self, ni, no, maxpool=True):
@@ -308,7 +292,6 @@ class DownConv(nn.Module):
 class UpConv(nn.Module):
     def __init__(self, ni, no, maxpool=True):
         super().__init__()
-        #self.convtranspose = nn.ConvTranspose2d(ni, no, 2, stride=2)
         self.convtranspose = nn.Conv2d(ni, no, 3, padding='same')
 
         self.convlayers = nn.Sequential(
@@ -339,7 +322,6 @@ class UNet(nn.Module):
         X0 = self.u1(X1)
         return X0
 
-
 class L1WithGradientLoss(nn.Module):
     def __init__(self, grad_weight=0.05):
         super().__init__()
@@ -347,31 +329,27 @@ class L1WithGradientLoss(nn.Module):
         self.grad_weight = grad_weight
 
     def forward(self, pred_res, target_res):
-        # 1. Primary pixel residual loss (unchanged)
+        # primary pixel residual loss
         loss_pixel = self.l1(pred_res, target_res)
 
-        # 2. Horizontal and vertical spatial gradients (B, C, H, W)
+        # horizontal and vertical spatial gradients (B, C, H, W)
+        # in prediction and target
         pred_dx = pred_res[:, :, :, 1:] - pred_res[:, :, :, :-1]
         pred_dy = pred_res[:, :, 1:, :] - pred_res[:, :, :-1, :]
-
         target_dx = target_res[:, :, :, 1:] - target_res[:, :, :, :-1]
         target_dy = target_res[:, :, 1:, :] - target_res[:, :, :-1, :]
 
-        # 3. L1 difference between predicted edges and true edges
+        # L1 difference between predicted edges and true edges
         loss_grad = self.l1(pred_dx, target_dx) + self.l1(pred_dy, target_dy)
 
+        # weighted L1 and L1 edge loss
         return loss_pixel + self.grad_weight * loss_grad
-
 
 def get_model():
     model = UNet().to(device=device, dtype=GPU_TORCH_FLOAT_DATATYPE)
     optimizer = optim.Adam(model.parameters(), lr=1e-3)
-    # loss_fn = nn.MSELoss()
-    #loss_fn = nn.L1Loss()
     loss_fn = L1WithGradientLoss(0.10)
-    #loss_fn = nn.SmoothL1Loss()
     return model, optimizer, loss_fn
-
 
 def train_batch(model, data, optimizer, criterion):
     model.train()
@@ -384,92 +362,62 @@ def train_batch(model, data, optimizer, criterion):
     optimizer.zero_grad()
     return loss.item()
 
-@torch.no_grad()
-def validate_batch(model, data, criterion):
-    model.eval()
-    x, y = data
-    _y = model(x)
-    loss = criterion(_y, y)
-    return loss.item()
-
 def iterative_back_projection(root_tensor, xp, max_val, alpha=0.5, iterations=4):
+    # post-prediction step, ensures bicubic consistency.
+    # ensure that the  bicubic downscaled version of our
+    # predicted image matches the original input image as closely as possible
+    # by incrementally adjusting the predicted image with the downscaled error
     for _ in range(iterations):
         xp_down = F.interpolate(xp, size=root_tensor.shape[-2:], mode="area")
         err_down = root_tensor - xp_down
         err_up = F.interpolate(err_down, size=xp.shape[-2:], mode="bicubic", align_corners=False)
         xp = torch.clamp(xp + alpha*err_up, 0.0, max_val)
-
     return xp.round().clamp(min=0.0, max=max_val)
-
-
-def eight_way_self_assemble(x, model):
-    def horizontal_flip(z):
-        return torch.flip(z, dims=[-1])
-    def vertical_flip(z):
-        return torch.flip(z, dims=[-2])
-    def transpose(z):
-        return z.transpose(-2, -1)
-    def horizontal_flip_vertical_flip(z):
-        return vertical_flip(horizontal_flip(z))
-    def horizontal_flip_transpose(z):
-        return transpose(horizontal_flip(z))
-    def undo_horizontal_flip_transpose(z):
-        return horizontal_flip(transpose(z))
-    def vertical_flip_transpose(z):
-        return transpose(vertical_flip(z))
-    def undo_vertical_flip_transpose(z):
-        return vertical_flip(transpose(z))
-    def horizontal_flip_vertical_flip_transpose(z):
-        return transpose(vertical_flip(horizontal_flip(z)))
-    def undo_horizontal_flip_vertical_flip_transpose(z):
-        return horizontal_flip(vertical_flip(transpose(z)))
-
-    yp = model(x) # base image
-    yp += horizontal_flip(model(horizontal_flip(x)))
-    yp += vertical_flip(model(vertical_flip(x)))
-    yp += horizontal_flip_vertical_flip(model(horizontal_flip_vertical_flip(x)))
-    yp += transpose(model(transpose(x)))
-    yp += undo_horizontal_flip_transpose(model(horizontal_flip_transpose(x)))
-    yp += undo_vertical_flip_transpose(model(vertical_flip_transpose(x)))
-    yp += undo_horizontal_flip_vertical_flip_transpose(model(horizontal_flip_vertical_flip_transpose(x)))
-    yp *= 1.0/8.0
-    return yp
 
 def infer_tiled_simple_with_self_assembly(model, x, core_size=896, margin=64):
     """
+    This is only used to create the output image and is done using
+    overlapping tiles in order to save memory and speed runtime on
+    typical GPUs.
+
     Steps across base_up in (core_size x core_size) blocks.
     Pads each block by `margin` on all sides before running the U-Net,
     then crops the margin back off and writes the clean core into the output.
 
-    This is originally googleAI generated code edited by me.
-
     All of this is done on the originally padded input image so that
     we have enough even pixels to not cause odd left over pixel artifacts
     and to make the operations simpler.
+
     We are padding additionally here just so that we can slice out the core size
-    On the edges easily. It likely is possible to skip this if the originally padding
-    is already as large as the margin (likely since the output target is double the size
+    on the edges easily. It likely is possible to skip this if the original padding
+    is already as large as the margin + padding (possible since the output target is double the size
     of the original image including padding), but then we would have to slice out the core
     image here instead of at the end of the program, and we still want to do
-    # iterative_back_propagation() after this. So adding some extra padding here that we
-    # remove within the function itself is clean and convenient.
+    iterative_back_propagation() after this. So adding some extra padding here that we
+    remove within the function itself is clean and convenient.
+
+    Note that we are still computing a residul image here, compared to the
+    bicubic upscaled x. The returned y is added to x after scaling by the caller.
     """
-    # model.eval()
     H, W = x.shape[-2:]
 
-    # Pad the full image so `margin` fits around the outer edges AND
+    # Pad the full input image so `margin` fits around the outer edges AND
     # H, W divide evenly into `core_size` blocks (1024 = 896 + 2*64 is a multiple of 8)
     pad_bottom = (core_size - H % core_size) % core_size
     pad_right = (core_size - W % core_size) % core_size
     padded = F.pad(x, (margin, margin + pad_right, margin, margin + pad_bottom), mode="reflect")
 
-    # initialize output to all zeros...
+    # initialize destination output to all zeros.
+    # note this is the original image size, not the padded image.
     y = torch.zeros_like(x)
 
-    # Walk the output grid in clean `core_size` steps
+    # Walk the output grid in even `core_size` steps
     for v in range(0, H, core_size):
         for h in range(0, W, core_size):
             # Grab the core + 64px margin on all 4 sides -> always (1024 x 1024)
+            # note that because of the padding v, h are margin pixels behind the
+            # corresponding location in the input image, but we will handle that
+            # when we slice out the clean core below...
             tile = padded[:, :, v : v + core_size + 2 * margin, h : h + core_size + 2 * margin]
 
             # use 2-way (Identity + Transpose) U-Net prediction as a self assembly
@@ -486,18 +434,10 @@ def infer_tiled_simple_with_self_assembly(model, x, core_size=896, margin=64):
             out_h = min(core_size, H - v)
             out_w = min(core_size, W - h)
             y[:, :, v : v + out_h, h : h + out_w] = clean_core[:, :, :out_h, :out_w]
+
     # pixel identical residual image using self-assembly and tiled
     # application of the model...
     return y
-
-def two_way_self_assemble(x, model):
-    def transpose(z):
-        return z.transpose(-2, -1)
-
-    yp = model(x) # base image
-    yp += transpose(model(transpose(x)))
-    yp *= 1.0/2.0
-    return yp
 
 def two_way_self_assemble_with_tiling(x, model):
     yp = infer_tiled_simple_with_self_assembly(model, x)
@@ -507,13 +447,14 @@ def extract_file_extension(filename):
     return filename.rsplit('.', 1)[1].lower()
 
 def upscale_image_with_deep_learning(input_filepath, output_filepath, opts):
-    # initialize seeds before we do anything...
+    # initialize fixed seeds before we do anything,
+    # so that we get exactly repeatable results for
+    # a given image...
     torch.manual_seed(503292)
     random.seed(503292)
     np.random.seed(503292)
 
     # create the dataset and dataloaders...
-    ### torch.xpu.empty_cache()
     dataset = ScalingDataset(input_filepath, DATASET_SIZE)
     trn_dl = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=SHUFFLE_BATCH)
 
@@ -523,32 +464,31 @@ def upscale_image_with_deep_learning(input_filepath, output_filepath, opts):
     exp_lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=COSINE_ANNEALING_TMAX, eta_min=1e-5)
 
     # perform training on input image with added noise...
-    sys.stderr.write("Begin training.\n")
-    seed_base = sum(dataset.root_image.shape)
-    n_epochs = N_EPOCHS # 32 # 64
+    verbose("Begin training.\n")
+    progress_bar(0.01)
+    n_epochs = N_EPOCHS
     for ex in range(n_epochs):
-            sys.stderr.write(f"Epoch {ex+1} ")
+            verbose(f"Epoch {ex+1} ")
             training_loss = []
             N = len(trn_dl)
 
             dataset.update_batch_parameters()
             for bx, data in enumerate(trn_dl, 1):
-                sys.stderr.write('.')
-                sys.stderr.flush()
+                verbose('.')
                 loss = train_batch(model, data, optimizer, criterion)
                 training_loss.append(loss)
 
             exp_lr_scheduler.step()
 
             epoch_loss = sum(training_loss)/len(training_loss)
-            sys.stderr.write(f"Mean Training loss: \t{epoch_loss:0.6f}\n")
+            verbose(f"Mean Training loss: \t{epoch_loss:0.6f}\n")
 
             # progress for darktable lua script to read
-            print(f"PROGRESS:{0.85 * (ex + 1) / n_epochs:.3f}", flush=True)
+            progress_bar(0.85 * (ex + 1) / n_epochs)
 
             if epoch_loss < 0.001:
                 break
-    sys.stderr.write("\nTraining completed.\n")
+    verbose("\nTraining completed.\n")
 
     # keep root image
     root_image = dataset.root_image
@@ -558,19 +498,17 @@ def upscale_image_with_deep_learning(input_filepath, output_filepath, opts):
     # release any GPU memory we can...
     del dataset
     gc.collect()
-    # torch.xpu.empty_cache()
-
-    sys.stderr.write("Creating super-scaled output image..."); sys.stderr.flush()
 
     # after the model is trained, create the upscaled image
+    verbose("Creating super-scaled output image..."); sys.stderr.flush()
     upscale_image = cv2.resize(root_image, dsize=None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
 
     # improve the image with the trained model...
     x = np.array(upscale_image)/max_val
     x = torch.tensor(x).permute(2, 0, 1).unsqueeze(0).to(device=device, dtype=GPU_TORCH_FLOAT_DATATYPE)
 
-    # progress for darktable lua script to read
-    print("PROGRESS:0.90", flush=True)
+    # advance progress for darktable lua script to read
+    progress_bar(0.90)
 
     model.eval()
     with torch.no_grad():
@@ -579,36 +517,33 @@ def upscale_image_with_deep_learning(input_filepath, output_filepath, opts):
         root_tensor =  torch.tensor(np.array(root_image)).permute(2, 0, 1).to(device=device, dtype=GPU_TORCH_FLOAT_DATATYPE)
         xp = iterative_back_projection(root_tensor, xp, max_val, iterations=3)
 
-    sys.stderr.write("OK.\n")
+    verbose("OK.\n")
+
+    # advance progress for darktable lua script to read
+    progress_bar(0.95)
 
     # remove the padding, which is now double in size since the scaling...
     xp = xp[:, :, top : xp.shape[-2] - bottom, left : xp.shape[-1] - right]
 
     # resize the image if requested...
     if opts.longedge > 0:
-        sys.stderr.write("Scaling output image to requested size..."); sys.stderr.flush()
+        verbose("Scaling output image to requested size..."); sys.stderr.flush()
         h, w = xp.shape[-2:]
         scale = opts.longedge / max(h, w)
         H, W = int(round(scale*h)), int(round(scale*w))
         xp = F.interpolate(xp.cpu(), size=(H, W), mode="area")
-        sys.stderr.write("OK.\n")
+        verbose("OK.\n")
 
     # choose 8 bit or 16 bit output
     # arrange data into cv2.COLOR_BGR format...
-    sys.stderr.write("Writing output image to file..."); sys.stderr.flush()
+    verbose("Writing output image to file..."); sys.stderr.flush()
     if root_image.dtype == np.uint16:
         img_numpy = xp.detach().to(device='cpu', dtype=torch.uint16).squeeze().numpy().transpose(1, 2, 0)
     else:
         img_numpy = xp.detach().to(device='cpu', dtype=torch.uint8).squeeze().numpy().transpose(1, 2, 0)
 
     # progress for darktable lua script to read
-    print("PROGRESS:0.98", flush=True)
-
-    # data is already arranged in cv2.COLOR_BGR format by the transpose above
-    #if extract_file_extension(output_filepath) == 'jpg':
-    #    cv2.imwrite(output_filepath, img_numpy, [cv2.IMWRITE_JPEG_QUALITY, 98])
-    #else:
-    #    cv2.imwrite(output_filepath, img_numpy)
+    progress_bar(0.98)
 
     # data is already arranged in cv2.COLOR_BGR format by the transpose above
     # use high quality settings for supported compression formats
@@ -618,13 +553,28 @@ def upscale_image_with_deep_learning(input_filepath, output_filepath, opts):
     else:
         format_options = []
     cv2.imwrite(output_filepath, img_numpy, format_options)
-    sys.stderr.write("OK.\n")
+    verbose("OK.\n")
+    progress_bar(1.00)
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(prog=sys.argv[0])
     parser.add_argument('-i', '--input', required=True, help='path to input image to upscale')
     parser.add_argument('-o', '--output', required=True, help='path to write 2x upscaled image file')
     parser.add_argument('-le', '--longedge', type=int, default=0, help='long edge dimension to scale the output image')
+    parser.add_argument('-v', '--verbose', action='store_true', help='print detailed progress messages to stderr')
+    parser.add_argument('-ps', '--progress', action='store_true', help='progress bar messages for darktable lua integration')
     opts = parser.parse_args(sys.argv[1:])
 
+    # set globals.
+    # detect GPU name and device and save as a globals,
+    # also determine bfloat16 autocast capability.
+    device_name = determine_gpu_device_name()
+    device = torch.device(device_name)
+    USE_BF16 = supports_bf16_autocast(device_name)
+    VERBOSE_FLAG = opts.verbose
+    PROGRESS_FLAG = opts.progress
+    verbose(f"Found GPU {device}.\n")
+
+    # run aasuperres algorithm and output image...
     upscale_image_with_deep_learning(opts.input, opts.output, opts)

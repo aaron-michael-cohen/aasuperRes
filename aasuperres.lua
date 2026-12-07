@@ -134,7 +134,7 @@ local function store_image(storage, image, format, filename, number, total, high
 
   -- Pass -u (unbuffered stdout) so PROGRESS lines stream immediately
   local cmd = string.format(
-    '"%s" -u "%s" --input "%s" --output "%s"',
+    '"%s" -u "%s" --input "%s" --output "%s" --progress',
     py,
     DEFAULT_SCRIPT_PATH,
     filename,
