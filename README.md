@@ -35,12 +35,31 @@ In side-by-side 16-bit comparisons on cropped wildlife captures (high-detail fur
 * **Pre-trained `RealPLKSR 2x` (the current neural upscaler in darktable):** Produces an overly aggressive, artificially sharpened look along high-contrast edges and introduces subtle ringing artifacts into smooth bokeh backgrounds.
 * **`aaSuperRes`:** Preserves natural, organic micro-texture with **no background ringing** and **no edge haloing**. The resulting `2×` image looks slightly softer than RealPLKSR and more photographic out of the box—giving you a clean, artifact-free 16-bit master file that responds predictably to gentle, controlled output sharpening in darktable (such as *diffuse or sharpen* or *contrast equalizer*).
 
+### Benchmarks (2× Upscaling, Apple M5)
+
+#### `Test2K` Dataset (100 Images, Full RGB, 0-px Border Shave)
+Evaluated across all 100 validation images (`1201.png`–`1300.png`) in full RGB against standard anti-aliased bicubic upscaling:
+
+| Method | Training Data | Full-RGB PSNR | Full-RGB SSIM | Avg Time / Image |
+| :--- | :--- | :---: | :---: | :---: |
+| Bicubic | None (Interpolation) | 28.6367 dB | 0.8790 | < 0.1s |
+| **aaSuperRes** | **None (True Zero-Shot)** | **29.8557 dB (+1.2190 dB)** | **0.9074** | **57.2s** |
+
+* **Consistency:** `aaSuperRes` outperformed Bicubic on **100 / 100 images (100.0%)** (`+1.1569 dB` median gain, `0.3843 dB` std dev, ranging from `+0.5421 dB` on `1287.png` to `+2.5845 dB` on `1269.png`).
+* **No Degradation:** `aaSuperRes` practically always results in an improvement and never performs worse than bicubic interpolation.
+
+#### High-Resolution Photography (Full 16-Bit TIFF, Full RGB)
+
+| Image | `DualSR` | `pytorch-ZSSR` | **aaSuperRes** |
+| :--- | :---: | :---: | :---: |
+| **Woodpecker** | 20.8486 dB (~7.5m, 8-bit) | 30.9594 dB (~6m, 8-bit) | **31.4864 dB (~65s, 16-bit)** |
+
 ### When Results Shine (and When They Will Vary)
 Because `aaSuperRes` refuses to invent detail that isn't physically present in your capture, **results will vary depending on your source image**:
 
-* **Where it shines:** Clean, well-focused captures with rich natural micro-texture (feathers, fur, bark, foliage, rock, weathered wood, woven fabric) and low-to-moderate noise—especially on cameras without an optical anti-aliasing filter, where crisp high-frequency edge structure extends right up to the Nyquist limit.
+* **Where it shines:** Clean, well-focused captures with rich natural micro-texture (feathers, fur, bark, foliage, rock, weathered wood, woven fabric) and low-to-moderate noise—especially on cameras without an optical anti-aliasing filter, where crisp high-frequency edge structure extends right up to the Nyquist limit. Use it as a post-processing step after editing before printing to get the best possible output quality. If desired, applying gentle sharpening on the upscaled image before sending to the printer works well.
 * **Where gains are subtle:** Heavily noisy high-ISO files, motion-blurred or missed-focus subjects, severe diffraction blur, or low-resolution web JPEGs lacking recurring detail across scales. If fine structure is completely absent from the source photo, `aaSuperRes` conservatively preserves the capture without hallucinating artificial sharpness. Denoising high-ISO files before scaling may greatly improve results. 
-
+* **Runtime:** Training a fresh network per image takes about a minute per 2K frame on Apple M5, making it ideal for favorite images you wish to print and select crops rather than high-volume batch exports.
 ---
 
 ## How It Works Under the Hood
@@ -58,7 +77,7 @@ Because `aaSuperRes` refuses to invent detail that isn't physically present in y
 * **End-to-End 16-Bit & 8-Bit Precision:** Preserves full 16-bit tonal depth (`uint16`) across TIFF and PNG, plus 8-bit JPEG support.
 * **Optional Target Long-Edge Resizing (`--longedge`):** Supersamples by `2×` and downscales cleanly using anti-aliased `cv2.INTER_AREA` when you want a specific output resolution (for example, restoring a heavily cropped subject back to a full 20MP print resolution) rather than a full `4×` pixel count.
 * **Multi-Megapixel Tiled Inference:** Processes large images in overlapping `1024×1024` tiles to prevent memory spikes and 32-bit convolution indexing limits.
-* **Hardware Accelerated:** Supports Apple Silicon (`MPS` with `bfloat16`), NVIDIA (`CUDA`), and `CPU`.
+* **Hardware Accelerated:** Supports Apple Silicon (`MPS` with `bfloat16`), NVIDIA (`CUDA`), Intel (`XPU`), and `CPU`.
 * **Native darktable Integration (`aasuperres.lua`):**
   * Appears directly inside darktable's **Export** module as **`aaSuperRes Super-Resolution`**.
   * Displays a live percentage progress bar in darktable's bottom-left job monitor and reports wall-clock completion time.
@@ -109,6 +128,10 @@ Clone the repository into darktable's `lua/contrib/` folder so `aasuperres.lua` 
     uv venv
     uv pip install -r requirements.txt
 
+**Note for Intel GPU (`XPU`) Users on Windows/Linux:** The default `pip` / `uv` install pulls the CPU-only PyTorch build on Windows. To enable Intel Arc / Core Ultra / Iris GPU acceleration (`xpu`), install PyTorch from the official Intel XPU wheel index before (or after) installing `requirements.txt`:
+
+    uv pip install torch --index-url https://download.pytorch.org/whl/xpu
+  
 ---
 
 ## Usage

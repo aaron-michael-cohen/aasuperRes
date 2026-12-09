@@ -82,11 +82,9 @@ import random
 import numpy as np
 import torch
 import torch.nn as nn
-import torchvision
 from torch.utils.data import Dataset, DataLoader
 import torch.optim as optim
 import torch.nn.functional as F
-from torchvision.transforms import v2
 import cv2
 
 CNN_KERNEL_SIZE = 5
@@ -111,19 +109,36 @@ VERBOSE_FLAG = False
 PROGRESS_FLAG = True
 
 # functions to determine GPU device and capabilities
-def supports_bf16_autocast(device_name: str) -> bool:
+def supports_bf16_autocast(device_name):
+    """
+    Check for support of bf16 on autocast.
+    Autocast makes the forward pass more efficient
+    while preserving the precision of the computed weight
+    matricies.
+    Need to handle some special cases here.
+    Intel XPU is supported on both Arc and Iris, however
+    on Iris the Intel Pytorch library falsly reports that
+    is_bf16_supported is True, so we have to check for that
+    case, using the XPU full Intel device name.
+    On CUDA we have to check for both autocast and bf16.
+    On Apple MPS bf16 is always supported in autocast.
+    On Intel bf16 autocast is supported on at least some Arc.
+    Bare CPU is supported, but it is very slow.
+    """
     if not torch.amp.autocast_mode.is_autocast_available(device_name):
         return False
 
     if device_name == "cuda":
         return torch.cuda.is_bf16_supported()
-    if device_name == "xpu":
+    elif device_name == "xpu" and ("Iris" not in torch.xpu.get_device_name(0)):
         return torch.xpu.is_bf16_supported()
-    if device_name == "mps":
+    elif device_name == "mps":
         return True
-    if device_name == "cpu":
+    elif device_name == "cpu":
         return True
-    return False
+    else:
+        return False
+
 
 def determine_gpu_device_name():
     name = 'cuda' if torch.cuda.is_available() \
@@ -180,15 +195,17 @@ def normalize_cv2_image_to_rgb(img):
 
 class ScalingDataset(Dataset):
     def __init__(self, base_image_path, dataset_size):
+        """
+        Create pairs of input and output images
+        The image_in of each pair is a source image downsampled and upscaled,
+        The image_out of each pair is the source image for the pair.
+        Make a pair of images for each down sampled image from the image_path until
+        the minimum dimension gets too small.
+        keep image in cv2.COLOR_BGR format for processing
+        """
         self.dataset_size = dataset_size
         self.crop_size = (None, None)
 
-        # create pairs of input and output images
-        # the image_in of each pair is a source image downsampled and upscaled,
-        # the image_out of each pair is the source image for the pair.
-        # make a pair of images for each down sampled image from the image_path until
-        # the minimum dimension gets too small
-        # keep image in cv2.COLOR_BGR format for processing
         root_image = normalize_cv2_image_to_rgb(cv2.imread(base_image_path, cv2.IMREAD_UNCHANGED))
         root_image, self.pad_top, self.pad_bottom, self.pad_left, self.pad_right = pad_to_multiple_of_two(root_image, PADDING_FACTOR)
         self.root_image = root_image
@@ -207,14 +224,14 @@ class ScalingDataset(Dataset):
         return self.dataset_size
 
     def __getitem__(self, idx):
-        # select a crop of the image randomly placed
-        # this keeps the batch size constant
-        # start_y, start_x = random.randrange(0, height - self.crop_size[0]), random.randrange(0, width - self.crop_size[1])
-        #
-        # note here that we only want to sample within the original unpadded image
-        # we are sampling here for the highest energy patch but sometimes
-        # we just pick randomly...
-        #
+        """
+        Select a crop of the image randomly placed.
+        This keeps the batch size constant
+
+        Note here that we only want to sample within the original unpadded image
+        We are sampling here for the highest energy patch but sometimes
+        we just pick randomly.
+        """
         height, width = self.image_out.shape[1:]
         num_candidates = 3 if random.random() < 0.80 else 1
         best_y, best_x = 0, 0
@@ -240,6 +257,7 @@ class ScalingDataset(Dataset):
     def flip_and_transpose_crop_randomly(self, image_in, image_out):
         """
         Applies independent random flips and transpose to a single (C, H, W) crop pair.
+        This helps to minimize positional and axis bias in the learning.
         """
         if random.random() < 0.5:
             image_in = torch.flip(image_in, dims=[-1])
@@ -363,10 +381,12 @@ def train_batch(model, data, optimizer, criterion):
     return loss.item()
 
 def iterative_back_projection(root_tensor, xp, max_val, alpha=0.5, iterations=4):
-    # post-prediction step, ensures bicubic consistency.
-    # ensure that the  bicubic downscaled version of our
-    # predicted image matches the original input image as closely as possible
-    # by incrementally adjusting the predicted image with the downscaled error
+    """
+    Post-prediction step, ensures bicubic consistency.
+    Ensure that the bicubic downscaled version of our
+    predicted image matches the original input image as closely as possible
+    by incrementally adjusting the predicted image with the downscaled error.
+    """
     for _ in range(iterations):
         xp_down = F.interpolate(xp, size=root_tensor.shape[-2:], mode="area")
         err_down = root_tensor - xp_down
@@ -405,7 +425,15 @@ def infer_tiled_simple_with_self_assembly(model, x, core_size=896, margin=64):
     # H, W divide evenly into `core_size` blocks (1024 = 896 + 2*64 is a multiple of 8)
     pad_bottom = (core_size - H % core_size) % core_size
     pad_right = (core_size - W % core_size) % core_size
-    padded = F.pad(x, (margin, margin + pad_right, margin, margin + pad_bottom), mode="reflect")
+    full_padding = (margin, margin + pad_right, margin, margin + pad_bottom)
+
+    # need to change the pad mode from reflect to replicate
+    # when the image is smaller than the padding
+    if full_padding[0] < W and full_padding[1] < W and full_padding[2] < H and  full_padding[3] < H:
+        padding_mode = "reflect"
+    else:
+        padding_mode = "replicate"
+    padded = F.pad(x, full_padding, mode=padding_mode)
 
     # initialize destination output to all zeros.
     # note this is the original image size, not the padded image.
@@ -439,7 +467,7 @@ def infer_tiled_simple_with_self_assembly(model, x, core_size=896, margin=64):
     # application of the model...
     return y
 
-def two_way_self_assemble_with_tiling(x, model):
+def two_way_self_ensemble_with_tiling(x, model):
     yp = infer_tiled_simple_with_self_assembly(model, x)
     return yp
 
@@ -470,7 +498,6 @@ def upscale_image_with_deep_learning(input_filepath, output_filepath, opts):
     for ex in range(n_epochs):
             verbose(f"Epoch {ex+1} ")
             training_loss = []
-            N = len(trn_dl)
 
             dataset.update_batch_parameters()
             for bx, data in enumerate(trn_dl, 1):
@@ -512,7 +539,7 @@ def upscale_image_with_deep_learning(input_filepath, output_filepath, opts):
 
     model.eval()
     with torch.no_grad():
-        yp = two_way_self_assemble_with_tiling(x, model)
+        yp = two_way_self_ensemble_with_tiling(x, model)
         xp = ((x + (yp/DIFFERENCE_SCALING_FACTOR))*max_val)
         root_tensor =  torch.tensor(np.array(root_image)).permute(2, 0, 1).to(device=device, dtype=GPU_TORCH_FLOAT_DATATYPE)
         xp = iterative_back_projection(root_tensor, xp, max_val, iterations=3)
@@ -574,7 +601,7 @@ if __name__ == "__main__":
     USE_BF16 = supports_bf16_autocast(device_name)
     VERBOSE_FLAG = opts.verbose
     PROGRESS_FLAG = opts.progress
-    verbose(f"Found GPU {device}.\n")
+    verbose(f"Found GPU {device} with USE_BF16={USE_BF16}.\n")
 
     # run aasuperres algorithm and output image...
     upscale_image_with_deep_learning(opts.input, opts.output, opts)
