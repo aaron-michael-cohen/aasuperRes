@@ -1,6 +1,6 @@
 # aaSuperRes
 
-**Zero-shot, single-image 2× super-resolution built specifically for photographers and darktable users—with zero external training data, zero hallucinated textures, and full 16-bit tonal integrity.**
+**Current Release: `v1.1.0`** — Zero-shot, single-image 2× super-resolution built specifically for photographers and darktable users—with zero external training data, zero hallucinated textures, and full 16-bit tonal integrity.**
 
 **aaSuperRes** is designed for wildlife, nature, documentary, landscape, and fine-art print photographers who need clean, honest magnification for heavy crops or large-format prints without surrendering the photographic truth of their original capture to an external AI dataset.
 
@@ -35,24 +35,28 @@ In side-by-side 16-bit comparisons on cropped wildlife captures (high-detail fur
 * **Pre-trained `RealPLKSR 2x` (the current neural upscaler in darktable):** Produces an overly aggressive, artificially sharpened look along high-contrast edges and introduces subtle ringing artifacts into smooth bokeh backgrounds.
 * **`aaSuperRes`:** Preserves natural, organic micro-texture with **no background ringing** and **no edge haloing**. The resulting `2×` image looks slightly softer than RealPLKSR and more photographic out of the box—giving you a clean, artifact-free 16-bit master file that responds predictably to gentle, controlled output sharpening in darktable (such as *diffuse or sharpen* or *contrast equalizer*).
 
-### Benchmarks (2× Upscaling, Apple M5)
+### Benchmarks
 
-#### `Test2K` Dataset (100 Images, Full RGB, 0-px Border Shave)
-Evaluated across all 100 validation images (`1201.png`–`1300.png`) in full RGB against standard anti-aliased bicubic upscaling:
+#### Test2K (100-Image 2K Photographic Benchmark — Apple M5, `bfloat16`)
 
-| Method | Training Data | Full-RGB PSNR | Full-RGB SSIM | Avg Time / Image |
-| :--- | :--- | :---: | :---: | :---: |
-| Bicubic | None (Interpolation) | 28.6367 dB | 0.8790 | < 0.1s |
-| **aaSuperRes** | **None (True Zero-Shot)** | **29.8557 dB (+1.2190 dB)** | **0.9074** | **57.2s** |
+| Method | Mean PSNR | Mean SSIM | Gain vs. Bicubic | Gain vs. Standard | Avg Runtime |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Bicubic (2× Baseline)** | 28.637&nbsp;dB | 0.879 | — | — | < 0.1s |
+| **aaSuperRes (Standard)** | 29.856&nbsp;dB | 0.907 | +1.219&nbsp;dB | — | 57.2s |
+| **aaSuperRes&nbsp;(<code>&#8209;&#8209;attention</code>)** | **29.913&nbsp;dB** | **0.908** | **+1.277&nbsp;dB** | **+0.058&nbsp;dB** (93% wins) | 173.7s |
 
-* **Consistency:** `aaSuperRes` outperformed Bicubic on **100 / 100 images (100.0%)** (`+1.1569 dB` median gain, `0.3843 dB` std dev, ranging from `+0.5421 dB` on `1287.png` to `+2.5845 dB` on `1269.png`).
-* **No Degradation:** `aaSuperRes` practically always results in an improvement and never performs worse than bicubic interpolation.
+* **Per-image consistency (--attention vs. Standard):** Outperformed Standard mode on **93 / 100** images (median **+0.051&nbsp;dB**, peak gain **+0.240&nbsp;dB** on dense repeating textures).
+* **Peak GPU memory:** **~5.2 GB** on real-world 16-bit darktable exports (fits comfortably within 8 GB+ GPUs via `1024 × 1024` tiled inference).
 
-#### High-Resolution Photography (Full 16-Bit TIFF, Full RGB)
+---
 
-| Image | `DualSR` | `pytorch-ZSSR` | **aaSuperRes** |
-| :--- | :---: | :---: | :---: |
-| **Woodpecker** | 20.8486 dB (~7.5m, 8-bit) | 30.9594 dB (~6m, 8-bit) | **31.4864 dB (~65s, 16-bit)** |
+#### 16-Bit Wildlife Crops (`bfloat16`)
+
+| Test Image | Bicubic (2×) | aaSuperRes (Standard) | aaSuperRes (<code>&#8209;&#8209;attention</code>) | Gain vs. Standard |
+| :--- | :---: | :---: | :---: | :---: |
+| **Woodpecker (16-bit TIFF)** | 30.364&nbsp;dB | 31.486&nbsp;dB | **31.523&nbsp;dB** | **+0.037&nbsp;dB** |
+| **Wolf (16-bit TIFF)** | — | 31.926&nbsp;dB | **31.967&nbsp;dB** | **+0.041&nbsp;dB** |
+
 
 ### When Results Shine (and When They Will Vary)
 Because `aaSuperRes` refuses to invent detail that isn't physically present in your capture, **results will vary depending on your source image**:
@@ -76,6 +80,7 @@ Because `aaSuperRes` refuses to invent detail that isn't physically present in y
 * **100% Single-Capture Provenance:** Zero external weights, zero model downloads, and zero hallucinated detail.
 * **End-to-End 16-Bit & 8-Bit Precision:** Preserves full 16-bit tonal depth (`uint16`) across TIFF and PNG, plus 8-bit JPEG support.
 * **Optional Target Long-Edge Resizing (`--longedge`):** Supersamples by `2×` and downscales cleanly using anti-aliased `cv2.INTER_AREA` when you want a specific output resolution (for example, restoring a heavily cropped subject back to a full 20MP print resolution) rather than a full `4×` pixel count.
+* **Optional Bottleneck Self-Attention (`--attention`):** Two-layer sequential non-local windowed self-attention (16 × 16 bottleneck windows = 32 × 32 input pixels, 1 head per layer, learned per-layer temperature log_scale and residual weight alpha) for recovering fine repeating micro-textures (feathers, fur, foliage, fabric) without external training data.
 * **Multi-Megapixel Tiled Inference:** Processes large images in overlapping `1024×1024` tiles to prevent memory spikes and 32-bit convolution indexing limits.
 * **Hardware Accelerated:** Supports Apple Silicon (`MPS` with `bfloat16`), NVIDIA (`CUDA`), Intel (`XPU`), and `CPU`.
 * **Native darktable Integration (`aasuperres.lua`):**
@@ -120,6 +125,8 @@ Clone the repository into darktable's `lua/contrib/` folder so `aasuperres.lua` 
    * Open darktable → **lighttable** → **script manager** (bottom-left panel).
    * Select **`contrib`** → click **`aaSuperRes/aasuperres`** to start it.
    * *(Optional)* Open **Settings (`Cmd+,` / `Ctrl+,`) → Lua options** to set **`aaSuperRes: Target long edge`** (leave `0` for full `2×` output, and leave `Python executable` empty to use the local `.venv` automatically).
+   * *(Optional)*: Open **Settings (`Cmd+,` / `Ctrl+,`) → Lua options** to set <strong><code>aaSuperRes: enable self&#8209;attention (~2.5&#8209;3x slower)</code></strong> (default: unchecked): Enables the 2-layer sequential bottleneck attention for finer micro-detail on clean, texture-rich best exports (~5.2 GB peak GPU memory; works cleanly on 8 GB+ GPUs).
+
 
 ### Option B: Standalone CLI Only
 
@@ -154,11 +161,12 @@ Clone the repository into darktable's `lua/contrib/` folder so `aasuperres.lua` 
 
 #### CLI Arguments
 
-| Flag | Description |
-| :--- | :--- |
-| `-i`, `--input` | Path to input image (16-bit/8-bit TIFF, PNG, JPEG, etc.) |
-| `-o`, `--output` | Path to output image |
-| `--longedge` | Optional target maximum long-edge dimension in pixels (ignored if omitted or `0`) |
+| Flag    | Description |
+| :------ | :---- |
+| <code>&#8209;i</code>,&nbsp;<code>&#8209;&#8209;input</code> | Path to input image (16-bit/8-bit TIFF, PNG, JPEG, etc.) |
+| <code>&#8209;o</code>,&nbsp;<code>&#8209;&#8209;output</code> | Path to output image |
+| <code>&#8209;&#8209;longedge</code> | Optional target maximum long-edge dimension in pixels (ignored if omitted or `0`) |
+| <code>&#8209;&#8209;attention</code> | Enable 2-layer sequential bottleneck windowed self-attention for higher micro-detail at ~2.5–3× longer runtime (ignored if omitted) |
 
 ---
 

@@ -66,11 +66,20 @@ Total Gain Over Bicubic: +1.1151 dB (30.3640 dB -> 31.4791 dB)
     N_EPOCHS = 30, COSINE_ANNEALING_TMAX = 34
     PSNR: 31.4864 dB  (+0.0073 dB)
 
+14. Optional two-layer sequential bottleneck windowed self-attention,
+    using --attention flag.
+    Window size = 16
+    Heads = 1
+    Layers = 2
+    Per head and layer scaling and alpha.
+    PSNR: 31.5231 dB (+0.0367 dB)
+
 Production Inference & I/O Pipeline:
 - End-to-end 16-bit TIFF support (uint16 / 65535.0 -> float32 [0, 1] -> uint16)
 - Tiled 2-way inference (1024x1024 tiles, 896x896 core, 64px margin) to avoid
   MPS 32-bit convolution indexing limits on multi-megapixel images
 - Un-pad in float32 -> optional cv2.INTER_AREA downscale to target print MP/edge
+
 ================================================================================
 """
 
@@ -78,6 +87,7 @@ import sys
 import gc
 import argparse
 import random
+import math
 
 import numpy as np
 import torch
@@ -193,6 +203,7 @@ def normalize_cv2_image_to_rgb(img):
     else:
         return img
 
+
 class ScalingDataset(Dataset):
     def __init__(self, base_image_path, dataset_size):
         """
@@ -288,12 +299,14 @@ class ScalingDataset(Dataset):
 
         return grids
 
+
 class Identity(nn.Module):
     def __init__(self):
         super().__init__()
 
     def forward(self, x):
         return x
+
 
 class DownConv(nn.Module):
     def __init__(self, ni, no, maxpool=True):
@@ -306,6 +319,7 @@ class DownConv(nn.Module):
 
     def forward(self, x):
         return self.model(x)
+
 
 class UpConv(nn.Module):
     def __init__(self, ni, no, maxpool=True):
@@ -324,21 +338,128 @@ class UpConv(nn.Module):
         x = self.convlayers(x)
         return x
 
+
+class MultiheadBottleneckPatchAttention(nn.Module):
+    def __init__(self, channels = 64, window_size = 16, n_heads = 2, temperature = 0.1):
+        super().__init__()
+        self.window_size = window_size
+        self.temperature = temperature
+        self.patch_embed = nn.ModuleList([nn.Conv2d(
+            channels,
+            channels,
+            kernel_size=3,
+            padding=1,
+            padding_mode="reflect",
+            groups=channels,
+            bias=False,
+        ) for i in range(n_heads)])
+        self.value_proj = nn.ModuleList([nn.Conv2d(channels, channels, kernel_size=1, bias=True) for i in range(n_heads)])
+        self.alpha = nn.Parameter(torch.zeros(n_heads))
+        self.log_scale = nn.Parameter(torch.full((n_heads,), math.log(1.0 / temperature)))
+        self.n_heads = n_heads
+        n_tokens = window_size * window_size
+        diag_mask = torch.eye(n_tokens, dtype=torch.bool).unsqueeze(0)
+        self.register_buffer("diag_mask", diag_mask, persistent=False)
+
+    def tensor_to_windows(self, x, ws):
+        """
+        Partitions a 4D spatial feature map into non-overlapping (ws x ws) windows
+        formatted as a 3D batch of token matrices for batched matrix multiplication.
+
+        Args:
+            x:  Tensor of shape (b, c, hp, wp), where hp and wp are divisible by ws.
+            ws: Window side length (e.g., 16 -> 256 tokens per window).
+
+        Returns:
+            Tensor of shape (b * nh * nw, ws * ws, c) with row-major token ordering.
+        """
+        b, c, hp, wp = x.shape
+        nh, nw = hp // ws, wp // ws
+        return (
+            x.view(b, c, nh, ws, nw, ws)
+            .permute(0, 2, 4, 3, 5, 1)
+            .reshape(-1, ws * ws, c)
+        )
+
+    def windows_to_tensor(self, win, b, c, hp, wp, ws):
+        """
+        Inverse of tensor_to_windows: reassembles a 3D stack of window token matrices
+        back into a 4D spatial feature map of shape (b, c, hp, wp).
+        """
+        nh, nw = hp // ws, wp // ws
+        return (
+            win.view(b, nh, nw, ws, ws, c)
+            .permute(0, 5, 1, 3, 2, 4)
+            .reshape(b, c, hp, wp)
+        )
+
+    def compute_one_head_qweights(self, patch_embed, x_in, ws, scale):
+        q = F.normalize(patch_embed(x_in), dim=1, eps=1e-6)
+        q_win = self.tensor_to_windows(q, ws)
+        attn = torch.bmm(q_win, q_win.transpose(1, 2)) * scale
+        attn = attn.masked_fill(self.diag_mask, -1e4)
+        weights = F.softmax(attn, dim=-1)
+        return weights
+
+    def compute_one_head_values(self, value_proj, x_in, ws):
+        v = value_proj(x_in)
+        v_win = self.tensor_to_windows(v, ws)
+        return v_win
+
+    def forward(self, x):
+        # establish sizes
+        b, c, h, w = x.shape
+        ws = self.window_size
+
+        # Step 1: Pad if needed so H and W divide evenly by 16
+        pad_h = (ws - h % ws) % ws
+        pad_w = (ws - w % ws) % ws
+        x_in = F.pad(x, (0, pad_w, 0, pad_h), mode="reflect") if (pad_h > 0 or pad_w > 0) else x
+        _, _, hp, wp = x_in.shape
+
+        # Step 2: create list of q_weights per head
+        scales = self.log_scale.exp().clamp(max=100.0) # update scales once per batch
+        weights = [self.compute_one_head_qweights(pe, x_in, ws, scale) for pe, scale in zip(self.patch_embed, scales)]
+
+        # Step 3: create list of values per head
+        vs_win = [self.compute_one_head_values(vp, x_in, ws) for vp in self.value_proj]
+
+        # Step 4: Blend matching feature payloads per head
+        outs = [torch.bmm(w, v) for w, v in zip(weights, vs_win)]
+
+        # Step 5: Blend heads while still in tiled (b * num_win, n_tokens, c) space:
+        blended_tiles = sum(a * o for a, o in zip(self.alpha, outs))
+
+        # Step 6: Reconstruct spatial tensor and crop only ONCE:
+        out = self.windows_to_tensor(blended_tiles, b, c, hp, wp, ws)
+        if pad_h > 0 or pad_w > 0:
+            out = out[:, :, :h, :w]
+        return x + out
+
+
 class UNet(nn.Module):
-    def __init__(self):
+    def __init__(self, use_attention):
         _nchannels = 32
         super().__init__()
         self.d1 = DownConv(3, _nchannels, maxpool=False)
         self.d2 = DownConv(_nchannels, _nchannels*2)
         self.u2 = UpConv( _nchannels*2, _nchannels)
         self.u1 = nn.Conv2d(_nchannels, 3, kernel_size=1, stride=1)
+        if use_attention:
+            self.b1 = nn.Sequential(
+                                MultiheadBottleneckPatchAttention(_nchannels*2, window_size=16, n_heads=1),
+                                MultiheadBottleneckPatchAttention(_nchannels*2, window_size=16, n_heads=1))
+        else:
+            self.b1 = Identity()
 
     def forward(self, x):
         x0 = self.d1(x)
         x1 = self.d2(x0)
+        x1 = self.b1(x1)
         X1 = self.u2(x1, x0)
         X0 = self.u1(X1)
         return X0
+
 
 class L1WithGradientLoss(nn.Module):
     def __init__(self, grad_weight=0.05):
@@ -363,22 +484,22 @@ class L1WithGradientLoss(nn.Module):
         # weighted L1 and L1 edge loss
         return loss_pixel + self.grad_weight * loss_grad
 
-def get_model():
-    model = UNet().to(device=device, dtype=GPU_TORCH_FLOAT_DATATYPE)
+
+def get_model(opts):
+    model = UNet(opts.attention).to(device=device, dtype=GPU_TORCH_FLOAT_DATATYPE)
     optimizer = optim.Adam(model.parameters(), lr=1e-3)
     loss_fn = L1WithGradientLoss(0.10)
     return model, optimizer, loss_fn
 
 def train_batch(model, data, optimizer, criterion):
-    model.train()
     x, y = data
     with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=USE_BF16):
         _y = model(x)
         loss = criterion(_y, y)
+    optimizer.zero_grad()
     loss.backward()
     optimizer.step()
-    optimizer.zero_grad()
-    return loss.item()
+    return loss.detach()
 
 def iterative_back_projection(root_tensor, xp, max_val, alpha=0.5, iterations=4):
     """
@@ -487,7 +608,7 @@ def upscale_image_with_deep_learning(input_filepath, output_filepath, opts):
     trn_dl = DataLoader(dataset, batch_size=BATCH_SIZE, shuffle=SHUFFLE_BATCH)
 
     # create pytorch objects...
-    model, optimizer, criterion = get_model()
+    model, optimizer, criterion = get_model(opts)
     # exp_lr_scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=10, gamma=0.1)
     exp_lr_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=COSINE_ANNEALING_TMAX, eta_min=1e-5)
 
@@ -495,6 +616,7 @@ def upscale_image_with_deep_learning(input_filepath, output_filepath, opts):
     verbose("Begin training.\n")
     progress_bar(0.01)
     n_epochs = N_EPOCHS
+    model.train()
     for ex in range(n_epochs):
             verbose(f"Epoch {ex+1} ")
             training_loss = []
@@ -507,7 +629,7 @@ def upscale_image_with_deep_learning(input_filepath, output_filepath, opts):
 
             exp_lr_scheduler.step()
 
-            epoch_loss = sum(training_loss)/len(training_loss)
+            epoch_loss = torch.stack(training_loss).mean().item()
             verbose(f"Mean Training loss: \t{epoch_loss:0.6f}\n")
 
             # progress for darktable lua script to read
@@ -516,6 +638,19 @@ def upscale_image_with_deep_learning(input_filepath, output_filepath, opts):
             if epoch_loss < 0.001:
                 break
     verbose("\nTraining completed.\n")
+
+    if VERBOSE_FLAG:
+        # output results of tuning attention parameters
+        # only when in verbose mode...
+        for name, param in model.named_parameters():
+            if "alpha" in name or "log_scale" in name:
+                vals = param.detach().float().cpu().tolist()
+                if "log_scale" in name:
+                    scales = [round(math.exp(v), 2) for v in vals]
+                    verbose(f"{name} -> scale: {scales}")
+                else:
+                    alphas = [round(v, 4) for v in vals]
+                    verbose(f"{name} -> alpha: {alphas}")
 
     # keep root image
     root_image = dataset.root_image
@@ -589,6 +724,7 @@ if __name__ == "__main__":
     parser.add_argument('-i', '--input', required=True, help='path to input image to upscale')
     parser.add_argument('-o', '--output', required=True, help='path to write 2x upscaled image file')
     parser.add_argument('-le', '--longedge', type=int, default=0, help='long edge dimension to scale the output image')
+    parser.add_argument('-attn', '--attention', action='store_true', help='use 2-headed attention, slower, better quality')
     parser.add_argument('-v', '--verbose', action='store_true', help='print detailed progress messages to stderr')
     parser.add_argument('-ps', '--progress', action='store_true', help='progress bar messages for darktable lua integration')
     opts = parser.parse_args(sys.argv[1:])

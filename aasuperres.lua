@@ -58,6 +58,15 @@ dt.preferences.register(
   65535
 )
 
+dt.preferences.register(
+  "aasuperres",
+  "use_attention",
+  "bool",
+  "aaSuperRes: enable self-attention (~2.5-3x slower)",
+  "Uses 2-layer sequential bottleneck attention for finer micro-details but longer run times",
+  false
+)
+
 local function resolve_python_path()
   local custom_py = dt.preferences.read("aasuperres", "python_path", "string")
   if file_exists(custom_py) then
@@ -110,6 +119,7 @@ end
 local function store_image(storage, image, format, filename, number, total, high_quality, extra_data)
   local py = resolve_python_path()
   local longedge = dt.preferences.read("aasuperres", "longedge", "integer")
+  local use_attention = dt.preferences.read("aasuperres", "use_attention", "bool")
 
   if py == "" then
     dt.print("aaSuperRes error: Create .venv in " .. SCRIPT_DIR .. " or set Python path in Settings -> Lua options")
@@ -143,6 +153,10 @@ local function store_image(storage, image, format, filename, number, total, high
 
   if longedge and longedge > 0 then
     cmd = string.format('%s --longedge %d', cmd, longedge)
+  end
+
+  if use_attention then
+    cmd = string.format('%s --attention', cmd)
   end
 
   local job_title = string.format("aaSuperRes (%d/%d): %s", number, total, image.filename)
